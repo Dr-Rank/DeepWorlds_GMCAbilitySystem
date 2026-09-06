@@ -199,6 +199,14 @@ void FGMASBoundQueueV2::CacheOperationPayload(const int OperationID, const FInst
 
 void FGMASBoundQueueV2::QueueClientOperation(const int OperationID)
 {
+	// 0 is the "not bound to GMC yet" sentinel from GetNextOperationID(); it has no cached payload,
+	// so queuing it would put an undrainable entry in the queue. QueueServerOperation already
+	// rejects it via its payload-presence check; this is the matching guard on the client path.
+	if (OperationID == 0)
+	{
+		return;
+	}
+
 	ClientQueuedOperations.Add(OperationID);
 }
 

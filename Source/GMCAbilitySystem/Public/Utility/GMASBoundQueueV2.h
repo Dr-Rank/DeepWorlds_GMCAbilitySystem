@@ -2,6 +2,7 @@
 
 #include "StructUtils/InstancedStruct.h"
 #include "GMASBoundQueueV2_Operations.h"
+#include "GMCAbilitySystem.h"          // LogGMCAbilitySystem, used by the BindToGMC guard below
 #include "GMCMovementUtilityComponent.h"
 #include "GMASBoundQueueV2.generated.h"
 
@@ -34,11 +35,45 @@ struct  FGMASBoundQueueV2
 	
 	int NextOperationID = 0;
 	
+	/**
+	 * True once BindToGMC() has run. Until then every operation-queuing path on this struct is
+	 * unusable, because they all need GMCMovementComponent.
+	 */
+	bool IsBoundToGMC() const { return GMCMovementComponent != nullptr; }
+
 	// Get the next operation ID
 	// Any positive ID is a server generated operation
 	// Any negative ID is a client generated operation
+	// Returns 0 when this queue is not yet bound to GMC. 0 is never a valid ID (the counter starts
+	// at 0 and is pre-incremented or pre-decremented), so callers use it as the failure sentinel.
 	int GetNextOperationID()
 	{
+		// CLEAR patch: this used to dereference GMCMovementComponent unguarded, and the member
+		// defaults to nullptr until BindToGMC() runs. QueueAbility() is BlueprintCallable, so any
+		// Blueprint that activates an ability before binding took down the whole process with
+		// EXCEPTION_ACCESS_VIOLATION reading 0x d8 (the Owner pointer inside GetNetMode()).
+		//
+		// That is reachable in normal use, not just by misuse. AGMC_Pawn::PostInitializeComponents
+		// calls Super::PostInitializeComponents() -- which spawns and possesses the default AI
+		// controller when AutoPossessAI is set, running possession Blueprints -- BEFORE it calls
+		// SetupReplicationComponent(), which is what eventually reaches BindToGMC(). So an
+		// auto-possessed AI pawn whose possession logic queues an ability crashes on load, while a
+		// player pawn does not, because player possession happens later. See the GMC ordering note
+		// in docs/AI/IMPLEMENTATION_STATUS.md.
+		//
+		// Guarded here rather than in QueueAbility() because every MakeOperationData() caller
+		// (abilities, effects, impulses, SetActorLocation, client-auth paths) reaches this same
+		// line -- roughly ten separate doors into one null dereference.
+		if (!IsBoundToGMC())
+		{
+			UE_LOG(LogGMCAbilitySystem, Warning,
+				TEXT("GMASBoundQueueV2: operation requested before BindToGMC(); dropping it. "
+					 "An ability or effect was queued before the ability component finished binding "
+					 "to its GMC movement component -- commonly an auto-possessed AI pawn whose "
+					 "possession Blueprint activates an ability."));
+			return 0;
+		}
+
 		if (GMCMovementComponent->GetNetMode() != NM_Client)
 		{
 			return ++NextOperationID;
@@ -107,13 +142,20 @@ public:
 
 		T BuiltData = Data;
 		BuiltData.OperationID = GetNextOperationID();
-		
+
+		// 0 means the queue is not bound to GMC yet (GetNextOperationID already warned). Do not
+		// cache a payload under an invalid ID -- that would leak an entry no drain path can match.
+		if (BuiltData.OperationID == 0)
+		{
+			return 0;
+		}
+
 		FInstancedStruct OutStruct;
 		OutStruct.InitializeAs<T>(BuiltData);
 
 		// Add to payload cache to reference it later
 		CacheOperationPayload(BuiltData.OperationID, OutStruct);
-		
+
 		return BuiltData.OperationID;
 	}
 
