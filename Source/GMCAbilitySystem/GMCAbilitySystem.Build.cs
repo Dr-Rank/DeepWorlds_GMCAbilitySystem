@@ -18,11 +18,17 @@ public class GMCAbilitySystem : ModuleRules
 				"GameplayTasks",
 				"GameplayTags",
 				"GameplayDebugger",
-				"StructUtils",
 				"NetCore"
 				// ... add other public dependencies that you statically link with here ...
 			}
 			);
+
+		// InstancedStruct moved into CoreUObject in UE 5.5 and the StructUtils plugin is deprecated there;
+		// only older engines still need the module.
+		if (Target.Version.MajorVersion == 5 && Target.Version.MinorVersion < 5)
+		{
+			PublicDependencyModuleNames.Add("StructUtils");
+		}
 		
 		PrivateDependencyModuleNames.AddRange(
 			new string[]
