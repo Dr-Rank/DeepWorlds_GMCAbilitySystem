@@ -52,6 +52,59 @@ namespace GMASApplyTrace {
 		ECVF_Default);
 }
 
+namespace
+{
+	// The OperationID of a client-made standard activation operation, else 0. Only that type is resent: the consumed
+	// ring stops its copies, and no such guard exists for the other client operation types.
+	int32 GetClientActivationOperationID(const FInstancedStruct& Operation)
+	{
+		if (Operation.GetScriptStruct() != FGMASBoundQueueV2AbilityActivationOperation::StaticStruct())
+		{
+			return 0;
+		}
+		const int32 OperationID = Operation.Get<FGMASBoundQueueV2AbilityActivationOperation>().OperationID;
+		return OperationID < 0 ? OperationID : 0;
+	}
+}
+
+#if !UE_BUILD_SHIPPING
+namespace GMASAttrTickTrace
+{
+	// Diagnostic: one line per prediction tick of a player pawn, with the RawValue of the traced attribute before and after
+	// the tick and each modifier applied to it. Floats carry their bits: compare the [SV] and [CL] lines of one ts.
+	static TAutoConsoleVariable<FString> CVarTraceTag(
+		TEXT("BL.GMAS.TraceAttrTick"),
+		TEXT(""),
+		TEXT("Attribute tag traced per prediction tick of player pawns, floats with their bits (e.g. Attribute.Common.Stamina). Empty = off."),
+		ECVF_Default);
+
+	// Game thread only: the prediction tick of one component ends before the next one starts.
+	static const UGMC_AbilitySystemComponent* TickOwner = nullptr;
+	static FGameplayTag TickTag;
+	static FString TickModifiers;
+
+	static FString FloatBits(float Value)
+	{
+		return FString::Printf(TEXT("%.9g(%08X)"), Value, FMath::AsUInt(Value));
+	}
+
+	static FGameplayTag GetTracedTag()
+	{
+		const FString TagName = CVarTraceTag.GetValueOnGameThread();
+		return TagName.IsEmpty() ? FGameplayTag() : FGameplayTag::RequestGameplayTag(FName(*TagName), false);
+	}
+}
+
+namespace GMASOperationResendDebug {
+	static int32 DropServerClientOperations = 0;
+	static FAutoConsoleVariableRef CVarDropServerClientOperations(
+		TEXT("GMAS.Debug.DropServerClientOps"),
+		DropServerClientOperations,
+		TEXT("Server: ignore the next N client ability activation operations in the move that first carries them, as if that ")
+		TEXT("move was lost. Each one must then arrive through a resend copy."),
+		ECVF_Cheat);
+}
+#endif
 
 
 // Sets default values for this component's properties
@@ -133,8 +186,9 @@ static FAutoConsoleCommandWithWorld GBLDumpAttrBindMap(
 		UE_LOG(LogGMCAbilitySystem, Log, TEXT("[BLMoveEnqueue] --- Bound Float index -> attribute map (%s) ---"), *GetNameSafe(Pawn));
 		for (const FAttribute& Attr : ASC->BoundAttributes.Attributes)
 		{
-			UE_LOG(LogGMCAbilitySystem, Log, TEXT("[BLMoveEnqueue] Float[%d]=%s (Value), Float[%d]=%s (RawValue) [combineMode=%d]"),
-				Attr.BoundIndex, *Attr.Tag.ToString(), Attr.BoundIndex + 1, *Attr.Tag.ToString(), static_cast<int32>(Attr.ValueCombineMode));
+			UE_LOG(LogGMCAbilitySystem, Log, TEXT("[BLMoveEnqueue] Float[%d]=%s (Value), Float[%d]=%s (RawValue) [combineMode=%d tolerance=%g]"),
+				Attr.BoundIndex, *Attr.Tag.ToString(), Attr.BoundIndex + 1, *Attr.Tag.ToString(), static_cast<int32>(Attr.ValueCombineMode),
+				Attr.ValueValidationTolerance);
 		}
 	})
 );
@@ -149,20 +203,25 @@ void UGMC_AbilitySystemComponent::BindReplicationData()
 	// We sort our attributes alphabetically by tag so that it's deterministic.
 	for (auto& AttributeForBind : BoundAttributes.Attributes)
 	{
-		// Combine mode is per-attribute (FAttributeData::ValueCombineMode, default CombineIfUnchanged). An attribute
-		// that changes every prediction tick (e.g. Stamina drain/regen) and does NOT feed movement can opt into
-		// AlwaysCombineOverwrite to stop defeating GMC move-combining. Applied to both Value and RawValue.
+		// Combine mode and validation tolerance are per attribute (FAttributeData), applied to both Value and RawValue.
+		// See FAttributeData::ValueCombineMode and ValueValidationTolerance for when an attribute may change them.
 		AttributeForBind.BoundIndex = GMCMovementComponent->BindSinglePrecisionFloat(AttributeForBind.Value,
 			EGMC_PredictionMode::ServerAuth_Output_ClientValidated,
 			AttributeForBind.ValueCombineMode,
 			EGMC_SimulationMode::Periodic_Output,
 			EGMC_InterpolationFunction::TargetValue);
 
-		GMCMovementComponent->BindSinglePrecisionFloat(AttributeForBind.RawValue,
+		const int32 RawValueBoundIndex = GMCMovementComponent->BindSinglePrecisionFloat(AttributeForBind.RawValue,
 		EGMC_PredictionMode::ServerAuth_Output_ClientValidated,
 		AttributeForBind.ValueCombineMode,
 		EGMC_SimulationMode::Periodic_Output,
 		EGMC_InterpolationFunction::TargetValue);
+
+		if (AttributeForBind.ValueValidationTolerance > 0.f)
+		{
+			GMCMovementComponent->SetSinglePrecisionFloatValidationTolerance(AttributeForBind.BoundIndex, AttributeForBind.ValueValidationTolerance);
+			GMCMovementComponent->SetSinglePrecisionFloatValidationTolerance(RawValueBoundIndex, AttributeForBind.ValueValidationTolerance);
+		}
 	}
 	
 	// Granted Abilities
@@ -232,6 +291,19 @@ void UGMC_AbilitySystemComponent::BindReplicationData()
 		EGMC_InterpolationFunction::TargetValue);
 
 	TaskDataResendBSeqBindIndex = GMCMovementComponent->BindInt(TaskDataResendBSeq,
+		EGMC_PredictionMode::ClientAuth_Input,
+		EGMC_CombineMode::CombineIfUnchanged,
+		EGMC_SimulationMode::None,
+		EGMC_InterpolationFunction::TargetValue);
+
+	// Activation operation resend (same settings as the TaskData resend).
+	OperationResendABindIndex = GMCMovementComponent->BindInstancedStruct(OperationResendA,
+		EGMC_PredictionMode::ClientAuth_Input,
+		EGMC_CombineMode::CombineIfUnchanged,
+		EGMC_SimulationMode::None,
+		EGMC_InterpolationFunction::TargetValue);
+
+	OperationResendBBindIndex = GMCMovementComponent->BindInstancedStruct(OperationResendB,
 		EGMC_PredictionMode::ClientAuth_Input,
 		EGMC_CombineMode::CombineIfUnchanged,
 		EGMC_SimulationMode::None,
@@ -314,7 +386,11 @@ void UGMC_AbilitySystemComponent::GenAncillaryTick(float DeltaTime, bool bIsComb
 			if (OutputState.InstancedStruct.Num() > BoundQueueV2.BI_OperationData)
 			{
 				const FInstancedStruct ClientPayloadOperationData = GMCMovementComponent->GetBoundInstancedStruct(BoundQueueV2.BI_OperationData, OutputState);
-				ServerProcessOperation(ClientPayloadOperationData, false);
+				ServerProcessOperationResends(false);
+				if (!ShouldDebugDropClientOperation(ClientPayloadOperationData))
+				{
+					ServerProcessOperation(ClientPayloadOperationData, false);
+				}
 			}
 		}
 		// [EXPERIMENTAL] Removed second GenPreLocalMoveExecution() call here:
@@ -365,7 +441,8 @@ void UGMC_AbilitySystemComponent::GenAncillaryTick(float DeltaTime, bool bIsComb
 		{
 			const FGMASBoundQueueV2OperationBaseData* LiveOperation = BoundQueueV2.OperationData.GetPtr<FGMASBoundQueueV2OperationBaseData>();
 			if (LiveOperation && LiveOperation->OperationID < 0
-				&& BoundQueueV2.IsValidClientOperation(BoundQueueV2.OperationData))
+				&& BoundQueueV2.IsValidClientOperation(BoundQueueV2.OperationData)
+				&& !ShouldDebugDropClientOperation(BoundQueueV2.OperationData))
 			{
 				ProcessOperation(BoundQueueV2.OperationData, false);
 			}
@@ -1207,6 +1284,19 @@ void UGMC_AbilitySystemComponent::GenPredictionTick(float DeltaTime)
 
 	const bool bReplaying = IsReplayingForGMASLogic();
 	BeginReplayPassIfNeeded(bReplaying);
+
+#if !UE_BUILD_SHIPPING
+	const FGameplayTag TracedTag = GMCMovementComponent->IsPlayerControlledPawn() ? GMASAttrTickTrace::GetTracedTag() : FGameplayTag();
+	const FAttribute* TracedAttributeIn = TracedTag.IsValid() ? GetAttributeByTag(TracedTag) : nullptr;
+	const float TracedRawIn = TracedAttributeIn ? TracedAttributeIn->RawValue : 0.f;
+	if (TracedAttributeIn)
+	{
+		GMASAttrTickTrace::TickOwner = this;
+		GMASAttrTickTrace::TickTag = TracedTag;
+		GMASAttrTickTrace::TickModifiers.Reset();
+	}
+#endif
+
 	if (!bReplaying)
 	{
 		ResolvePendingReplayStamps();
@@ -1237,7 +1327,11 @@ void UGMC_AbilitySystemComponent::GenPredictionTick(float DeltaTime)
 		// Server processes client output payloads
 		const FGMC_PawnState OutputState = GMCMovementComponent->SV_GetLastClientData().OutputState;
 		const FInstancedStruct ClientPayloadOperationData = GMCMovementComponent->GetBoundInstancedStruct(BoundQueueV2.BI_OperationData, OutputState);
-		ServerProcessOperation(ClientPayloadOperationData, true);
+		ServerProcessOperationResends(true);
+		if (!ShouldDebugDropClientOperation(ClientPayloadOperationData))
+		{
+			ServerProcessOperation(ClientPayloadOperationData, true);
+		}
 	}
 	else
 	{
@@ -1314,6 +1408,21 @@ void UGMC_AbilitySystemComponent::GenPredictionTick(float DeltaTime)
 		}
 	}
 	CurrentReplayPhase = EGMASReplayPhase::None;
+
+#if !UE_BUILD_SHIPPING
+	if (TracedAttributeIn)
+	{
+		if (const FAttribute* TracedAttributeOut = GetAttributeByTag(TracedTag))
+		{
+			UE_LOG(LogGMCAbilitySystem, Log, TEXT("[AttrTick] [%s] replay=%d sub=%d ts=%.6f at=%.6f dt=%s raw=%s -> %s value=%s%s"),
+				HasAuthority() ? TEXT("SV") : TEXT("CL"), bReplaying ? 1 : 0, GMCMovementComponent->IsSubSteppedIteration() ? 1 : 0,
+				MoveTimestamp, ActionTimer, *GMASAttrTickTrace::FloatBits(DeltaTime), *GMASAttrTickTrace::FloatBits(TracedRawIn),
+				*GMASAttrTickTrace::FloatBits(TracedAttributeOut->RawValue), *GMASAttrTickTrace::FloatBits(TracedAttributeOut->Value),
+				*GMASAttrTickTrace::TickModifiers);
+		}
+		GMASAttrTickTrace::TickOwner = nullptr;
+	}
+#endif
 }
 
 void UGMC_AbilitySystemComponent::GenSimulationTick(float DeltaTime)
@@ -1391,72 +1500,46 @@ void UGMC_AbilitySystemComponent::PreLocalMoveExecution()
 				LastIssuedTaskDataSeq = FMath::RandRange(1, 1 << 30);
 			}
 			TaskDataSeq = ++LastIssuedTaskDataSeq;
-			UnackedTaskData.Add({TaskData, TaskDataSeq, FPlatformTime::Seconds()});
+			TaskDataResendBuffer.Add(TaskData, TaskDataSeq);
 		}
 	}
+
+	BoundQueueV2.GenPreLocalMoveExecution();
 
 	if (!HasAuthority())
 	{
-		FillTaskDataResendSlots();
+		OperationResendBuffer.Add(BoundQueueV2.OperationData, GetClientActivationOperationID(BoundQueueV2.OperationData));
+		FillResendSlots();
 	}
-	BoundQueueV2.GenPreLocalMoveExecution();
 }
 
-void UGMC_AbilitySystemComponent::FillTaskDataResendSlots()
+void UGMC_AbilitySystemComponent::FillResendSlots()
 {
-	TaskDataResendA.Reset();
-	TaskDataResendASeq = 0;
-	TaskDataResendB.Reset();
-	TaskDataResendBSeq = 0;
-
-	if (UnackedTaskData.IsEmpty())
-	{
-		return;
-	}
-
 	// The acknowledgement reads the move history, which only a predicting client keeps.
 	if (!GMCMovementComponent || !GMCMovementComponent->IsUsingClientPrediction())
 	{
-		UnackedTaskData.Reset();
-		return;
+		TaskDataResendBuffer.Reset();
+		OperationResendBuffer.Reset();
 	}
 
-	// The task heartbeat watchdog owns a payload that is still not acknowledged after this delay.
-	constexpr double MaxResendSeconds = 2.0;
-	constexpr int32 MaxUnackedTaskData = 16;
-	const double Now = FPlatformTime::Seconds();
-	for (int32 Index = UnackedTaskData.Num() - 1; Index >= 0; --Index)
-	{
-		const FUnackedTaskData& Entry = UnackedTaskData[Index];
-		if (Now - Entry.QueuedRealTime > MaxResendSeconds || Index < UnackedTaskData.Num() - MaxUnackedTaskData)
-		{
-			const FGMCAbilityTaskData* Header = Entry.Payload.GetPtr<FGMCAbilityTaskData>();
-			UE_LOG(LogGMCAbilitySystem, Warning,
-				TEXT("[TaskResend] Payload seq=%d (AbilityID=%d TaskID=%d) not acknowledged after %.2f s, resend stopped (%d pending)."),
-				Entry.Seq, Header ? Header->AbilityID : -1, Header ? Header->TaskID : -1, Now - Entry.QueuedRealTime, UnackedTaskData.Num());
-			UnackedTaskData.RemoveAt(Index);
-		}
-	}
+	TaskDataResendBuffer.FillSlots(TaskDataResendA, TaskDataResendASeq, TaskDataResendB, TaskDataResendBSeq, TaskDataSeq);
 
-	// Oldest first: the server dispatches in sequence order, so the oldest copy must not wait behind a newer one.
-	for (const FUnackedTaskData& Entry : UnackedTaskData)
-	{
-		if (Entry.Seq == TaskDataSeq)
-		{
-			continue;
-		}
-		if (TaskDataResendASeq == 0)
-		{
-			TaskDataResendA = Entry.Payload;
-			TaskDataResendASeq = Entry.Seq;
-		}
-		else
-		{
-			TaskDataResendB = Entry.Payload;
-			TaskDataResendBSeq = Entry.Seq;
-			break;
-		}
-	}
+	int32 OperationResendAID = 0;
+	int32 OperationResendBID = 0;
+	OperationResendBuffer.FillSlots(OperationResendA, OperationResendAID, OperationResendB, OperationResendBID,
+		GetClientActivationOperationID(BoundQueueV2.OperationData));
+}
+
+FString UGMC_AbilitySystemComponent::DescribeTaskDataPayload(const FInstancedStruct& Payload)
+{
+	const FGMCAbilityTaskData* Header = Payload.GetPtr<FGMCAbilityTaskData>();
+	return FString::Printf(TEXT("AbilityID=%d TaskID=%d"), Header ? Header->AbilityID : -1, Header ? Header->TaskID : -1);
+}
+
+FString UGMC_AbilitySystemComponent::DescribeOperationPayload(const FInstancedStruct& Payload)
+{
+	const FGMASBoundQueueV2AbilityActivationOperation* Operation = Payload.GetPtr<FGMASBoundQueueV2AbilityActivationOperation>();
+	return Operation ? FString::Printf(TEXT("tag=%s"), *Operation->InputTag.ToString()) : FString();
 }
 
 void UGMC_AbilitySystemComponent::CL_OnAPMoveReceived(double APMoveTimestamp)
@@ -1464,7 +1547,8 @@ void UGMC_AbilitySystemComponent::CL_OnAPMoveReceived(double APMoveTimestamp)
 	// GMC passes only increasing timestamps, except after its own reset (ClearTransientData): follow it.
 	LastReceivedAPMoveTimestamp = APMoveTimestamp;
 
-	if (UnackedTaskData.IsEmpty() || !GMCMovementComponent || TaskDataSeqBindIndex < 0)
+	if ((TaskDataResendBuffer.IsEmpty() && OperationResendBuffer.IsEmpty()) || !GMCMovementComponent || TaskDataSeqBindIndex < 0
+		|| OperationResendABindIndex < 0)
 	{
 		return;
 	}
@@ -1481,13 +1565,22 @@ void UGMC_AbilitySystemComponent::CL_OnAPMoveReceived(double APMoveTimestamp)
 		}
 		if (Move.MetaData.Timestamp == APMoveTimestamp)
 		{
-			const int32 SeqA = GMCMovementComponent->GetBoundInt(TaskDataSeqBindIndex, Move.InputState);
-			const int32 SeqB = GMCMovementComponent->GetBoundInt(TaskDataResendASeqBindIndex, Move.InputState);
-			const int32 SeqC = GMCMovementComponent->GetBoundInt(TaskDataResendBSeqBindIndex, Move.InputState);
-			UnackedTaskData.RemoveAll([SeqA, SeqB, SeqC](const FUnackedTaskData& Entry)
+			if (!TaskDataResendBuffer.IsEmpty())
 			{
-				return Entry.Seq == SeqA || Entry.Seq == SeqB || Entry.Seq == SeqC;
-			});
+				const int32 Seqs[] = {
+					GMCMovementComponent->GetBoundInt(TaskDataSeqBindIndex, Move.InputState),
+					GMCMovementComponent->GetBoundInt(TaskDataResendASeqBindIndex, Move.InputState),
+					GMCMovementComponent->GetBoundInt(TaskDataResendBSeqBindIndex, Move.InputState)};
+				TaskDataResendBuffer.Acknowledge(Seqs);
+			}
+			if (!OperationResendBuffer.IsEmpty())
+			{
+				const int32 OperationIDs[] = {
+					GetClientActivationOperationID(GMCMovementComponent->GetBoundInstancedStruct(BoundQueueV2.BI_OperationData, Move.InputState)),
+					GetClientActivationOperationID(GMCMovementComponent->GetBoundInstancedStruct(OperationResendABindIndex, Move.InputState)),
+					GetClientActivationOperationID(GMCMovementComponent->GetBoundInstancedStruct(OperationResendBBindIndex, Move.InputState))};
+				OperationResendBuffer.Acknowledge(OperationIDs);
+			}
 		}
 		return;
 	}
@@ -1570,6 +1663,7 @@ void UGMC_AbilitySystemComponent::InstantiateAttributes()
 			NewAttribute.bIsGMCBound = AttributeData.bGMCBound;
 			NewAttribute.bStartFull = AttributeData.bStartFull;
 			NewAttribute.ValueCombineMode = AttributeData.ValueCombineMode;
+			NewAttribute.ValueValidationTolerance = AttributeData.ValueValidationTolerance;
 			NewAttribute.Init();
 			
 			if(AttributeData.bGMCBound){
@@ -2264,6 +2358,65 @@ void UGMC_AbilitySystemComponent::ClearAbilityAndTaskData() {
 	TaskDataResendASeq = 0;
 	TaskDataResendB.Reset();
 	TaskDataResendBSeq = 0;
+	OperationResendA.Reset();
+	OperationResendB.Reset();
+}
+
+
+void UGMC_AbilitySystemComponent::ServerProcessOperationResends(bool bFromMovementTick)
+{
+	if (!OperationResendA.IsValid() && !OperationResendB.IsValid())
+	{
+		return;
+	}
+
+	// ProcessOperation writes the live slot, and the ancillary tick reads that slot again.
+	const FInstancedStruct LiveOperationData = BoundQueueV2.OperationData;
+	for (const FInstancedStruct* Copy : {&OperationResendA, &OperationResendB})
+	{
+		// A copy of an operation that already ran is the normal case: stop it before it enters the payload cache.
+		const int32 OperationID = GetClientActivationOperationID(*Copy);
+		if (OperationID == 0 || WasActivationOperationConsumed(OperationID))
+		{
+			continue;
+		}
+
+		ServerProcessOperation(*Copy, bFromMovementTick);
+
+		if (WasActivationOperationConsumed(OperationID))
+		{
+			// The move that first carried this operation never ran here: lost, discarded by the client, or audited out.
+			UE_LOG(LogGMCAbilitySystem, Log, TEXT("[OpResend] Operation %d (%s) recovered from a resend copy at ActionTimer=%.4f."),
+				OperationID, *DescribeOperationPayload(*Copy), ActionTimer);
+		}
+	}
+	BoundQueueV2.OperationData = LiveOperationData;
+}
+
+
+bool UGMC_AbilitySystemComponent::ShouldDebugDropClientOperation(const FInstancedStruct& Operation)
+{
+#if !UE_BUILD_SHIPPING
+	const int32 OperationID = GetClientActivationOperationID(Operation);
+	if (OperationID == 0)
+	{
+		return false;
+	}
+	// Every pass over the move that first carried the operation must ignore it.
+	if (OperationID == DebugDroppedOperationID)
+	{
+		return true;
+	}
+	if (GMASOperationResendDebug::DropServerClientOperations > 0 && !WasActivationOperationConsumed(OperationID))
+	{
+		--GMASOperationResendDebug::DropServerClientOperations;
+		DebugDroppedOperationID = OperationID;
+		UE_LOG(LogGMCAbilitySystem, Log, TEXT("[OpResend] Debug drop of operation %d (%s), %d drop(s) left."),
+			OperationID, *DescribeOperationPayload(Operation), GMASOperationResendDebug::DropServerClientOperations);
+		return true;
+	}
+#endif
+	return false;
 }
 
 
@@ -4395,8 +4548,24 @@ void UGMC_AbilitySystemComponent::ApplyAbilityAttributeModifier(const FGMCAttrib
 		if(!AffectedAttribute->bIsGMCBound && !HasAuthority()) {
 			return;
 		}
-		
+
+#if !UE_BUILD_SHIPPING
+		const bool bTraced = GMASAttrTickTrace::TickOwner == this && AttributeModifier.AttributeTag == GMASAttrTickTrace::TickTag;
+		const float TracedModifierValue = bTraced ? AttributeModifier.CalculateModifierValue(*AffectedAttribute) : 0.f;
+#endif
+
 		AffectedAttribute->AddModifier(AttributeModifier);
+
+#if !UE_BUILD_SHIPPING
+		if (bTraced)
+		{
+			GMASAttrTickTrace::TickModifiers += FString::Printf(TEXT(" | %s op=%d hist=%d get=%s mdt=%s mod=%s raw=%s"),
+				*GetNameSafe(AttributeModifier.SourceAbilityEffect.Get()), static_cast<int32>(AttributeModifier.Op),
+				AttributeModifier.bRegisterInHistory ? 1 : 0, *GMASAttrTickTrace::FloatBits(AttributeModifier.GetValue()),
+				*GMASAttrTickTrace::FloatBits(AttributeModifier.DeltaTime), *GMASAttrTickTrace::FloatBits(TracedModifierValue),
+				*GMASAttrTickTrace::FloatBits(AffectedAttribute->RawValue));
+		}
+#endif
 	}
 }
 
