@@ -219,8 +219,16 @@ void UGMC_AbilitySystemComponent::BindReplicationData()
 
 		if (AttributeForBind.ValueValidationTolerance > 0.f)
 		{
+#if GMAS_WITH_GMC_VALIDATION_TOLERANCE
 			GMCMovementComponent->SetSinglePrecisionFloatValidationTolerance(AttributeForBind.BoundIndex, AttributeForBind.ValueValidationTolerance);
 			GMCMovementComponent->SetSinglePrecisionFloatValidationTolerance(RawValueBoundIndex, AttributeForBind.ValueValidationTolerance);
+#else
+			// Fork: this GMC has no per-bind validation tolerance (see GMCAbilitySystem.Build.cs).
+			UE_LOG(LogGMCAbilitySystem, Warning,
+				TEXT("%s: ValueValidationTolerance %g ignored, this GMC build has no SetSinglePrecisionFloatValidationTolerance. The attribute validates at GMC's default tolerance."),
+				*AttributeForBind.Tag.ToString(), AttributeForBind.ValueValidationTolerance);
+			(void)RawValueBoundIndex;
+#endif
 		}
 	}
 	

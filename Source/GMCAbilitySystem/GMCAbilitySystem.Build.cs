@@ -29,7 +29,12 @@ public class GMCAbilitySystem : ModuleRules
 		{
 			PublicDependencyModuleNames.Add("StructUtils");
 		}
-		
+
+		// Fork: FAttributeData::ValueValidationTolerance needs UGMC_MovementUtilityCmp::SetSinglePrecisionFloatValidationTolerance,
+		// which released GMC (2.3.9, 2.3.10) does not have. Set to 1 only with a GMC build that provides it; at 0 a
+		// non-zero tolerance is ignored with a warning and the attribute validates at GMC's default tolerance.
+		PublicDefinitions.Add("GMAS_WITH_GMC_VALIDATION_TOLERANCE=0");
+
 		PrivateDependencyModuleNames.AddRange(
 			new string[]
 			{
